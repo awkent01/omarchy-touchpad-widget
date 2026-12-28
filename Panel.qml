@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "Model.js" as Model
 
 Panel {
@@ -79,6 +80,9 @@ Panel {
     "Gone tactile"
   ]
   property int phraseIndex: 0
+  // Faded here rather than on the label, which does not exist until the panel
+  // is first opened.
+  property real heroStatusOpacity: 1.0
 
   // Whichever list is "active" given the current touchpad state. Empty when
   // there is no device, which is what parks the rotation on a static label.
@@ -98,12 +102,12 @@ Panel {
     return String(list[phraseIndex % list.length] || "No device")
   }
 
-  readonly property color hoverFill: bar
-    ? Style.hoverFillFor(bar.foreground, Color.accent)
-    : "transparent"
-  readonly property color selectedFill: bar
-    ? Style.selectedFillFor(bar.foreground, Color.accent)
-    : "transparent"
+  // The bar injects itself only after the widget has been created, so nothing
+  // here may read `bar` without a fallback.
+  readonly property color panelForeground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property string panelFontFamily: bar ? bar.fontFamily : Style.font.family
+
+  readonly property color hoverFill: Style.hoverFillFor(panelForeground, Commons.Color.accent)
 
   function moveCursor(delta) {
     var sections = allSections
@@ -115,6 +119,21 @@ Panel {
     } else {
       if (sIdx > 0) focusSection = sections[sIdx - 1]
     }
+  }
+
+  // Keep the keyboard cursor on screen when the panel is short enough to
+  // scroll. Rows register themselves by section as they are built.
+  property var sectionItems: ({})
+  function revealCursor() {
+    var area = panel.loadedContent ? panel.loadedContent.scrollArea : null
+    var item = sectionItems[focusSection]
+    if (!area || !item) return
+    var flick = area.contentItem
+    var top = item.mapToItem(flick.contentItem, 0, 0).y
+    var limit = Math.max(0, flick.contentHeight - flick.height)
+    if (top < flick.contentY) flick.contentY = Math.max(0, top)
+    else if (top + item.height > flick.contentY + flick.height)
+      flick.contentY = Math.min(limit, top + item.height - flick.height)
   }
 
   function moveCursorH(delta) {
@@ -261,7 +280,7 @@ Panel {
     // never going to fix a hazard that lives in the open.
     //
     // So the name is embedded as a literal. It is the one string in this file
-    // that comes from outside: Model.parseTouchpadDevice admits only a
+    // that comes from outside: Model.parseDeviceName admits only a
     // printable, length-capped name, and Model.luaQuote renders it as escaped
     // bytes, so it cannot close the literal or carry a newline out of it.
     var deviceLiteral = Model.luaQuote(deviceName)
@@ -332,7 +351,7 @@ Panel {
     String(Qt.resolvedUrl("touchpad-state")).replace(/^file:\/\//, "")
 
   // Randomised per shell start, and passed to the collector as an argument
-  // rather than baked into its script. hyprctl's device list is the one
+  // rather than baked into its script. The touchpad's name is the one
   // free-form string in that stream, so a device named after a fixed marker
   // could otherwise shift every field after it by one and hand the parser a
   // value from the wrong slot.
@@ -355,14 +374,17 @@ Panel {
   }
 
   // ---- IPC ----
-  IpcHandler {
+  // ShellIpc rather than a bare IpcHandler: the bar builds one copy of this
+  // widget per monitor, and ShellIpc lets a single copy answer the target. It
+  // is also what makes the target reachable over omarchy-shell's own socket.
+  ShellIpc {
     target: "awkent01.touchpad"
 
-    function open() { root.open() }
-    function close() { root.close() }
-    function toggle() { root.toggle() }
-    function show() { root.open() }
-    function hide() { root.close() }
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
   }
 
   // ---- Lifecycle ----
@@ -403,8 +425,8 @@ Panel {
   SequentialAnimation {
     id: phraseSwap
     PropertyAnimation {
-      target: heroStatus; property: "opacity"
-      to: 0.0; duration: 180; easing.type: Easing.OutQuad
+      target: root; property: "heroStatusOpacity"
+      to: 0.0; duration: Style.duration(120); easing.type: Easing.OutCubic
     }
     ScriptAction {
       script: {
@@ -413,8 +435,8 @@ Panel {
       }
     }
     PropertyAnimation {
-      target: heroStatus; property: "opacity"
-      to: 1.0; duration: 260; easing.type: Easing.InQuad
+      target: root; property: "heroStatusOpacity"
+      to: 1.0; duration: Style.duration(180); easing.type: Easing.OutCubic
     }
   }
 
@@ -426,7 +448,7 @@ Panel {
     target: root
     function onActivePhrasesChanged() {
       phraseSwap.stop()
-      heroStatus.opacity = 1.0
+      root.heroStatusOpacity = 1.0
       root.phraseIndex = 0
     }
   }
@@ -463,14 +485,17 @@ Panel {
   // A hung collector is not merely slow -- refresh() will not start a second
   // run while one is live, so the panel would sit on stale state indefinitely.
   //
+  // The device name comes from omarchy-hw-touchpad, the same lookup
+  // omarchy-toggle-input-device uses, so the pad this widget tunes is always
+  // the pad it toggles -- including ones whose name never says "touchpad".
+  //
   // Bytes: every producer is capped at the point it writes. StdioCollector has
   // no size limit of its own, so an unbounded writer on this pipe is an
-  // unbounded buffer inside the shell -- 64K is already far more device JSON
-  // than any real machine produces, and the option reads are a line each.
+  // unbounded buffer inside the shell -- and every read here is a single line.
   Process {
     id: stateProc
     command: root.bounded(15, ["bash", "-c",
-      "timeout 2 hyprctl devices -j 2>/dev/null | head -c 65536; echo \"$2\"; " +
+      "timeout 2 omarchy-hw-touchpad 2>/dev/null | head -c 4096; echo \"$2\"; " +
       "timeout 2 hyprctl getoption input:touchpad:natural_scroll -j 2>/dev/null | head -c 4096; echo \"$2\"; " +
       "timeout 2 hyprctl getoption input:touchpad:scroll_factor -j 2>/dev/null | head -c 4096; echo \"$2\"; " +
       "timeout 2 hyprctl getoption 'input:touchpad:tap-to-click' -j 2>/dev/null | head -c 4096; echo \"$2\"; " +
@@ -503,7 +528,7 @@ Panel {
         var parts = String(text || "").split(root.splitMarker)
         if (parts.length < 8) return
 
-        root.deviceName = Model.parseTouchpadDevice(parts[0])
+        root.deviceName = Model.parseDeviceName(parts[0])
         root.naturalScroll = Model.parseBool(parts[1])
         root.scrollFactor = Model.parseFloat(parts[2]) || 0.4
         root.pendingScrollFactor = root.scrollFactor
@@ -549,442 +574,475 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(340))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight)
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
-    PanelKeyCatcher {
+    // Built on first open rather than at shell startup, once per monitor.
+    content: PanelKeyCatcher {
       id: keyCatcher
+      property alias scrollArea: scrollArea
+      implicitHeight: column.implicitHeight
       anchors.fill: parent
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) { root.cursorActive = true; return }
-        if (dy !== 0) root.moveCursor(dy)
+        if (dy !== 0) { root.moveCursor(dy); root.revealCursor() }
         else if (dx !== 0) root.moveCursorH(dx)
       }
       onActivateRequested: if (root.cursorActive) root.activateCursor()
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
-      Column {
-        id: column
+      // A side bar leaves the panel the screen's height, but a short or heavily
+      // scaled display can still be shorter than the content.
+      ScrollView {
+        id: scrollArea
         anchors.fill: parent
-        spacing: Style.space(14)
+        clip: true
+        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+        ScrollBar.vertical.policy: column.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+        Binding {
+          target: scrollArea.contentItem
+          property: "interactive"
+          value: column.implicitHeight > scrollArea.height
+        }
 
-        // ========== Hero: Touchpad icon + status + power toggle ==========
-        Item {
-          width: parent.width
-          implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, powerSwitch.implicitHeight)
+        Column {
+          id: column
+          width: scrollArea.availableWidth
+          spacing: Style.space(14)
 
-          Text {
-            id: heroIcon
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            text: root.icon
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.display
-            opacity: root.touchpadEnabled ? 1.0 : 0.5
-          }
+          // ========== Hero: Touchpad icon + status + power toggle ==========
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, powerSwitch.implicitHeight)
 
-          ToggleSwitch {
-            id: powerSwitch
-            visible: root.deviceName !== ""
-            checked: root.touchpadEnabled
-            hasCursor: root.cursorActive && root.focusSection === "header"
-            foreground: root.bar.foreground
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            onHovered: function(on) {
-              if (on) {
-                root.cursorActive = true
-                root.focusSection = "header"
+            Text {
+              textFormat: Text.PlainText
+              id: heroIcon
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.icon
+              color: root.panelForeground
+              font.family: root.panelFontFamily
+              font.pixelSize: Style.font.display
+              opacity: root.touchpadEnabled ? 1.0 : 0.5
+            }
+
+            ToggleSwitch {
+              id: powerSwitch
+              Component.onCompleted: root.sectionItems["header"] = powerSwitch
+              visible: root.deviceName !== ""
+              checked: root.touchpadEnabled
+              hasCursor: root.cursorActive && root.focusSection === "header"
+              foreground: root.panelForeground
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              onHovered: function(on) {
+                if (on) {
+                  root.cursorActive = true
+                  root.focusSection = "header"
+                }
+              }
+              onToggled: root.toggleTouchpad()
+
+              PanelToolTip {
+                visible: powerSwitch.containsMouse
+                text: root.touchpadEnabled ? "Disable touchpad" : "Enable touchpad"
+                fontFamily: root.panelFontFamily
               }
             }
-            onToggled: root.toggleTouchpad()
 
-            PanelToolTip {
-              visible: powerSwitch.containsMouse
-              text: root.touchpadEnabled ? "Disable touchpad" : "Enable touchpad"
-              fontFamily: root.bar.fontFamily
+            Column {
+              id: heroLabels
+              anchors.left: heroIcon.right
+              anchors.leftMargin: Style.space(14)
+              anchors.right: parent.right
+              anchors.rightMargin: powerSwitch.visible ? powerSwitch.width + Style.space(12) : 0
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Text {
+                textFormat: Text.PlainText
+                text: "Touchpad"
+                color: root.panelForeground
+                font.family: root.panelFontFamily
+                font.pixelSize: Style.font.title
+                font.bold: true
+                elide: Text.ElideRight
+                width: parent.width
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                id: heroStatus
+                text: root.heroStatusText.toUpperCase()
+                opacity: root.heroStatusOpacity
+                color: Qt.darker(root.panelForeground, 1.4)
+                font.family: root.panelFontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.letterSpacing: 1.2
+                elide: Text.ElideRight
+                width: parent.width
+              }
             }
           }
 
+          PanelSeparator {
+            foreground: root.panelForeground
+          }
+
+          // ========== Scroll speed slider ==========
           Column {
-            id: heroLabels
-            anchors.left: heroIcon.right
-            anchors.leftMargin: Style.space(14)
-            anchors.right: parent.right
-            anchors.rightMargin: powerSwitch.visible ? powerSwitch.width + Style.space(12) : 0
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(2)
+            width: parent.width
+            spacing: Style.space(8)
+            opacity: root.touchpadEnabled ? 1.0 : 0.4
 
-            Text {
-              text: "Touchpad"
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              elide: Text.ElideRight
+            Item {
               width: parent.width
+              implicitHeight: scrollLabel.implicitHeight
+
+              Text {
+                textFormat: Text.PlainText
+                id: scrollLabel
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Scroll Speed"
+                color: root.panelForeground
+                font.family: root.panelFontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: {
+                  var v = scrollSlider.dragging ? scrollSlider.liveValue : root.scrollFactor
+                  return Model.scrollSpeedLabel(v) + "  " + v.toFixed(1)
+                }
+                color: Qt.darker(root.panelForeground, 1.4)
+                font.family: root.panelFontFamily
+                font.pixelSize: Style.font.caption
+              }
             }
 
-            Text {
-              id: heroStatus
-              text: root.heroStatusText.toUpperCase()
-              color: Qt.darker(root.bar.foreground, 1.4)
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 1.2
-              elide: Text.ElideRight
+            Item {
               width: parent.width
-            }
-          }
-        }
+              implicitHeight: Math.max(minusBtn.implicitHeight, scrollRow.implicitHeight, plusBtn.implicitHeight)
 
-        PanelSeparator {
-          foreground: root.bar.foreground
-        }
+              // Minus button
+              CursorSurface {
+                id: minusSurface
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(32)
+                height: Style.space(32)
+                hasCursor: false
+                foreground: root.panelForeground
+                fill: root.hoverFill
 
-        // ========== Scroll speed slider ==========
-        Column {
-          width: parent.width
-          spacing: Style.space(8)
-          opacity: root.touchpadEnabled ? 1.0 : 0.4
+                Text {
+                  textFormat: Text.PlainText
+                  id: minusBtn
+                  anchors.centerIn: parent
+                  text: "−"
+                  color: root.panelForeground
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Style.font.heading
+                  opacity: root.scrollFactor <= 0.1 ? 0.3 : 1.0
+                }
 
-          Item {
-            width: parent.width
-            implicitHeight: scrollLabel.implicitHeight
-
-            Text {
-              id: scrollLabel
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              text: "Scroll Speed"
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.body
-            }
-
-            Text {
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              text: {
-                var v = scrollSlider.dragging ? scrollSlider.liveValue : root.scrollFactor
-                return Model.scrollSpeedLabel(v) + "  " + v.toFixed(1)
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.adjustScrollFactor(-0.1)
+                  onContainsMouseChanged: if (containsMouse) {
+                    root.cursorActive = true
+                    root.focusSection = "scroll"
+                  }
+                }
               }
-              color: Qt.darker(root.bar.foreground, 1.4)
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
+
+              // Slider track
+              CursorSurface {
+                id: scrollRow
+                Component.onCompleted: root.sectionItems["scroll"] = scrollRow
+                anchors.left: minusSurface.right
+                anchors.right: plusSurface.left
+                anchors.leftMargin: Style.space(4)
+                anchors.rightMargin: Style.space(4)
+                anchors.verticalCenter: parent.verticalCenter
+                height: scrollSlider.implicitHeight + Style.spacing.controlGap
+                hasCursor: root.cursorActive && root.focusSection === "scroll"
+                foreground: root.panelForeground
+                outline: true
+
+                PanelSlider {
+                  id: scrollSlider
+                  bar: root.bar
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(6)
+                  anchors.rightMargin: Style.space(6)
+                  minimum: 0.1
+                  maximum: 2.0
+                  step: 0.1
+                  value: root.scrollFactor
+                  onMoved: function(v) { root.setScrollFactor(v) }
+                  onReleased: function(v) {
+                    scrollDebounce.stop()
+                    root.setScrollFactor(v)
+                    root.commitScrollFactor()
+                  }
+                }
+
+                HoverHandler {
+                  onHoveredChanged: if (hovered) {
+                    root.cursorActive = true
+                    root.focusSection = "scroll"
+                  }
+                }
+              }
+
+              // Plus button
+              CursorSurface {
+                id: plusSurface
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(32)
+                height: Style.space(32)
+                hasCursor: false
+                foreground: root.panelForeground
+                fill: root.hoverFill
+
+                Text {
+                  textFormat: Text.PlainText
+                  id: plusBtn
+                  anchors.centerIn: parent
+                  text: "+"
+                  color: root.panelForeground
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Style.font.heading
+                  opacity: root.scrollFactor >= 2.0 ? 0.3 : 1.0
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.adjustScrollFactor(0.1)
+                  onContainsMouseChanged: if (containsMouse) {
+                    root.cursorActive = true
+                    root.focusSection = "scroll"
+                  }
+                }
+              }
             }
           }
 
-          Item {
-            width: parent.width
-            implicitHeight: Math.max(minusBtn.implicitHeight, scrollRow.implicitHeight, plusBtn.implicitHeight)
+          PanelSeparator {
+            foreground: root.panelForeground
+          }
 
-            // Minus button
-            CursorSurface {
-              id: minusSurface
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(32)
-              height: Style.space(32)
-              hasCursor: false
-              foreground: root.bar.foreground
-              fill: root.hoverFill
+          // ========== Pointer speed slider ==========
+          // Range is Hyprland's [-1.0, 1.0], centered on 0.0 rather than running
+          // low-to-high like the scroll slider above it.
+          Column {
+            width: parent.width
+            spacing: Style.space(8)
+            opacity: root.touchpadEnabled ? 1.0 : 0.4
+
+            Item {
+              width: parent.width
+              implicitHeight: pointerLabel.implicitHeight
 
               Text {
-                id: minusBtn
-                anchors.centerIn: parent
-                text: "−"
-                color: root.bar.foreground
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.heading
-                opacity: root.scrollFactor <= 0.1 ? 0.3 : 1.0
+                textFormat: Text.PlainText
+                id: pointerLabel
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Pointer Speed"
+                color: root.panelForeground
+                font.family: root.panelFontFamily
+                font.pixelSize: Style.font.body
               }
-
-              MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.adjustScrollFactor(-0.1)
-                onContainsMouseChanged: if (containsMouse) {
-                  root.cursorActive = true
-                  root.focusSection = "scroll"
-                }
-              }
-            }
-
-            // Slider track
-            CursorSurface {
-              id: scrollRow
-              anchors.left: minusSurface.right
-              anchors.right: plusSurface.left
-              anchors.leftMargin: Style.space(4)
-              anchors.rightMargin: Style.space(4)
-              anchors.verticalCenter: parent.verticalCenter
-              height: scrollSlider.implicitHeight + Style.spacing.controlGap
-              hasCursor: root.cursorActive && root.focusSection === "scroll"
-              foreground: root.bar.foreground
-              outline: true
-
-              PanelSlider {
-                id: scrollSlider
-                bar: root.bar
-                anchors.fill: parent
-                anchors.leftMargin: Style.space(6)
-                anchors.rightMargin: Style.space(6)
-                minimum: 0.1
-                maximum: 2.0
-                step: 0.1
-                value: root.scrollFactor
-                onMoved: function(v) { root.setScrollFactor(v) }
-                onReleased: function(v) {
-                  scrollDebounce.stop()
-                  root.setScrollFactor(v)
-                  root.commitScrollFactor()
-                }
-              }
-
-              HoverHandler {
-                onHoveredChanged: if (hovered) {
-                  root.cursorActive = true
-                  root.focusSection = "scroll"
-                }
-              }
-            }
-
-            // Plus button
-            CursorSurface {
-              id: plusSurface
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(32)
-              height: Style.space(32)
-              hasCursor: false
-              foreground: root.bar.foreground
-              fill: root.hoverFill
 
               Text {
-                id: plusBtn
-                anchors.centerIn: parent
-                text: "+"
-                color: root.bar.foreground
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.heading
-                opacity: root.scrollFactor >= 2.0 ? 0.3 : 1.0
+                textFormat: Text.PlainText
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: {
+                  var v = pointerSlider.dragging ? pointerSlider.liveValue : root.pointerSpeed
+                  return Model.pointerSpeedLabel(v) + "  " + v.toFixed(1)
+                }
+                color: Qt.darker(root.panelForeground, 1.4)
+                font.family: root.panelFontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(pMinusBtn.implicitHeight, pointerRow.implicitHeight, pPlusBtn.implicitHeight)
+
+              CursorSurface {
+                id: pMinusSurface
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(32)
+                height: Style.space(32)
+                hasCursor: false
+                foreground: root.panelForeground
+                fill: root.hoverFill
+
+                Text {
+                  textFormat: Text.PlainText
+                  id: pMinusBtn
+                  anchors.centerIn: parent
+                  text: "−"
+                  color: root.panelForeground
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Style.font.heading
+                  opacity: root.pointerSpeed <= -1.0 ? 0.3 : 1.0
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.adjustPointerSpeed(-0.1)
+                  onContainsMouseChanged: if (containsMouse) {
+                    root.cursorActive = true
+                    root.focusSection = "pointer"
+                  }
+                }
               }
 
-              MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.adjustScrollFactor(0.1)
-                onContainsMouseChanged: if (containsMouse) {
-                  root.cursorActive = true
-                  root.focusSection = "scroll"
+              CursorSurface {
+                id: pointerRow
+                Component.onCompleted: root.sectionItems["pointer"] = pointerRow
+                anchors.left: pMinusSurface.right
+                anchors.right: pPlusSurface.left
+                anchors.leftMargin: Style.space(4)
+                anchors.rightMargin: Style.space(4)
+                anchors.verticalCenter: parent.verticalCenter
+                height: pointerSlider.implicitHeight + Style.spacing.controlGap
+                hasCursor: root.cursorActive && root.focusSection === "pointer"
+                foreground: root.panelForeground
+                outline: true
+
+                PanelSlider {
+                  id: pointerSlider
+                  bar: root.bar
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(6)
+                  anchors.rightMargin: Style.space(6)
+                  minimum: -1.0
+                  maximum: 1.0
+                  step: 0.1
+                  value: root.pointerSpeed
+                  onMoved: function(v) { root.setPointerSpeed(v) }
+                  onReleased: function(v) {
+                    pointerDebounce.stop()
+                    root.setPointerSpeed(v)
+                    root.commitPointerSpeed()
+                  }
+                }
+
+                HoverHandler {
+                  onHoveredChanged: if (hovered) {
+                    root.cursorActive = true
+                    root.focusSection = "pointer"
+                  }
+                }
+              }
+
+              CursorSurface {
+                id: pPlusSurface
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(32)
+                height: Style.space(32)
+                hasCursor: false
+                foreground: root.panelForeground
+                fill: root.hoverFill
+
+                Text {
+                  textFormat: Text.PlainText
+                  id: pPlusBtn
+                  anchors.centerIn: parent
+                  text: "+"
+                  color: root.panelForeground
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Style.font.heading
+                  opacity: root.pointerSpeed >= 1.0 ? 0.3 : 1.0
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.adjustPointerSpeed(0.1)
+                  onContainsMouseChanged: if (containsMouse) {
+                    root.cursorActive = true
+                    root.focusSection = "pointer"
+                  }
                 }
               }
             }
           }
-        }
 
-        PanelSeparator {
-          foreground: root.bar.foreground
-        }
-
-        // ========== Pointer speed slider ==========
-        // Range is Hyprland's [-1.0, 1.0], centered on 0.0 rather than running
-        // low-to-high like the scroll slider above it.
-        Column {
-          width: parent.width
-          spacing: Style.space(8)
-          opacity: root.touchpadEnabled ? 1.0 : 0.4
-
-          Item {
-            width: parent.width
-            implicitHeight: pointerLabel.implicitHeight
-
-            Text {
-              id: pointerLabel
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              text: "Pointer Speed"
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.body
-            }
-
-            Text {
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              text: {
-                var v = pointerSlider.dragging ? pointerSlider.liveValue : root.pointerSpeed
-                return Model.pointerSpeedLabel(v) + "  " + v.toFixed(1)
-              }
-              color: Qt.darker(root.bar.foreground, 1.4)
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
-            }
+          PanelSeparator {
+            foreground: root.panelForeground
           }
 
-          Item {
+          // ========== Toggle rows ==========
+          Column {
             width: parent.width
-            implicitHeight: Math.max(pMinusBtn.implicitHeight, pointerRow.implicitHeight, pPlusBtn.implicitHeight)
+            spacing: Style.space(6)
+            opacity: root.touchpadEnabled ? 1.0 : 0.4
 
-            CursorSurface {
-              id: pMinusSurface
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(32)
-              height: Style.space(32)
-              hasCursor: false
-              foreground: root.bar.foreground
-              fill: root.hoverFill
-
-              Text {
-                id: pMinusBtn
-                anchors.centerIn: parent
-                text: "−"
-                color: root.bar.foreground
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.heading
-                opacity: root.pointerSpeed <= -1.0 ? 0.3 : 1.0
-              }
-
-              MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.adjustPointerSpeed(-0.1)
-                onContainsMouseChanged: if (containsMouse) {
-                  root.cursorActive = true
-                  root.focusSection = "pointer"
-                }
-              }
+            ToggleRow {
+              width: parent.width
+              label: "Natural Scrolling"
+              description: "Scroll content in the direction of finger movement"
+              checked: root.naturalScroll
+              sectionName: "natural"
+              interactive: root.touchpadEnabled
+              onToggled: root.toggleNaturalScroll()
             }
 
-            CursorSurface {
-              id: pointerRow
-              anchors.left: pMinusSurface.right
-              anchors.right: pPlusSurface.left
-              anchors.leftMargin: Style.space(4)
-              anchors.rightMargin: Style.space(4)
-              anchors.verticalCenter: parent.verticalCenter
-              height: pointerSlider.implicitHeight + Style.spacing.controlGap
-              hasCursor: root.cursorActive && root.focusSection === "pointer"
-              foreground: root.bar.foreground
-              outline: true
-
-              PanelSlider {
-                id: pointerSlider
-                bar: root.bar
-                anchors.fill: parent
-                anchors.leftMargin: Style.space(6)
-                anchors.rightMargin: Style.space(6)
-                minimum: -1.0
-                maximum: 1.0
-                step: 0.1
-                value: root.pointerSpeed
-                onMoved: function(v) { root.setPointerSpeed(v) }
-                onReleased: function(v) {
-                  pointerDebounce.stop()
-                  root.setPointerSpeed(v)
-                  root.commitPointerSpeed()
-                }
-              }
-
-              HoverHandler {
-                onHoveredChanged: if (hovered) {
-                  root.cursorActive = true
-                  root.focusSection = "pointer"
-                }
-              }
+            ToggleRow {
+              width: parent.width
+              label: "Tap to Click"
+              description: "Tap the touchpad to click"
+              checked: root.tapToClick
+              sectionName: "tap"
+              interactive: root.touchpadEnabled
+              onToggled: root.toggleTapToClick()
             }
 
-            CursorSurface {
-              id: pPlusSurface
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              width: Style.space(32)
-              height: Style.space(32)
-              hasCursor: false
-              foreground: root.bar.foreground
-              fill: root.hoverFill
-
-              Text {
-                id: pPlusBtn
-                anchors.centerIn: parent
-                text: "+"
-                color: root.bar.foreground
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.heading
-                opacity: root.pointerSpeed >= 1.0 ? 0.3 : 1.0
-              }
-
-              MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.adjustPointerSpeed(0.1)
-                onContainsMouseChanged: if (containsMouse) {
-                  root.cursorActive = true
-                  root.focusSection = "pointer"
-                }
-              }
+            ToggleRow {
+              width: parent.width
+              label: "Disable While Typing"
+              description: "Ignore touchpad input while typing"
+              checked: root.disableWhileTyping
+              sectionName: "typing"
+              interactive: root.touchpadEnabled
+              onToggled: root.toggleDisableWhileTyping()
             }
-          }
-        }
 
-        PanelSeparator {
-          foreground: root.bar.foreground
-        }
-
-        // ========== Toggle rows ==========
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-          opacity: root.touchpadEnabled ? 1.0 : 0.4
-
-          ToggleRow {
-            width: parent.width
-            label: "Natural Scrolling"
-            description: "Scroll content in the direction of finger movement"
-            checked: root.naturalScroll
-            sectionName: "natural"
-            enabled: root.touchpadEnabled
-            onToggled: root.toggleNaturalScroll()
-          }
-
-          ToggleRow {
-            width: parent.width
-            label: "Tap to Click"
-            description: "Tap the touchpad to click"
-            checked: root.tapToClick
-            sectionName: "tap"
-            enabled: root.touchpadEnabled
-            onToggled: root.toggleTapToClick()
-          }
-
-          ToggleRow {
-            width: parent.width
-            label: "Disable While Typing"
-            description: "Ignore touchpad input while typing"
-            checked: root.disableWhileTyping
-            sectionName: "typing"
-            enabled: root.touchpadEnabled
-            onToggled: root.toggleDisableWhileTyping()
-          }
-
-          ToggleRow {
-            width: parent.width
-            label: "Two-Finger Right Click"
-            description: "Use two-finger tap for right-click"
-            checked: root.clickfingerBehavior
-            sectionName: "clickfinger"
-            enabled: root.touchpadEnabled
-            onToggled: root.toggleClickfingerBehavior()
+            ToggleRow {
+              width: parent.width
+              label: "Two-Finger Right Click"
+              description: "Use two-finger tap for right-click"
+              checked: root.clickfingerBehavior
+              sectionName: "clickfinger"
+              interactive: root.touchpadEnabled
+              onToggled: root.toggleClickfingerBehavior()
+            }
           }
         }
       }
@@ -994,16 +1052,17 @@ Panel {
   // ========== Reusable toggle row component ==========
   component ToggleRow: CursorSurface {
     id: toggleRow
+    Component.onCompleted: root.sectionItems[sectionName] = toggleRow
     required property string label
     required property string description
     required property bool checked
     required property string sectionName
-    property bool enabled: true
+    property bool interactive: true
 
     signal toggled()
 
     hasCursor: root.cursorActive && root.focusSection === sectionName
-    foreground: root.bar.foreground
+    foreground: root.panelForeground
     fill: root.hoverFill
 
     implicitHeight: rowContent.implicitHeight + Style.spacing.rowPaddingX
@@ -1016,7 +1075,7 @@ Panel {
         root.cursorActive = true
         root.focusSection = toggleRow.sectionName
       }
-      onClicked: if (toggleRow.enabled) toggleRow.toggled()
+      onClicked: if (toggleRow.interactive) toggleRow.toggled()
     }
 
     Item {
@@ -1037,19 +1096,21 @@ Panel {
         spacing: Style.space(1)
 
         Text {
+          textFormat: Text.PlainText
           text: toggleRow.label
-          color: root.bar.foreground
-          font.family: root.bar.fontFamily
+          color: root.panelForeground
+          font.family: root.panelFontFamily
           font.pixelSize: Style.font.body
           elide: Text.ElideRight
           width: parent.width
         }
 
         Text {
+          textFormat: Text.PlainText
           visible: toggleRow.description !== ""
           text: toggleRow.description
-          color: Qt.darker(root.bar.foreground, 1.5)
-          font.family: root.bar.fontFamily
+          color: Qt.darker(root.panelForeground, 1.5)
+          font.family: root.panelFontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
           width: parent.width
@@ -1062,8 +1123,8 @@ Panel {
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         checked: toggleRow.checked
-        foreground: root.bar.foreground
-        onToggled: if (toggleRow.enabled) toggleRow.toggled()
+        foreground: root.panelForeground
+        onToggled: if (toggleRow.interactive) toggleRow.toggled()
       }
     }
   }

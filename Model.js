@@ -6,7 +6,6 @@
 // having happened -- a parser that will chew on an unbounded string is a parser
 // that can be made to hang the shell.
 var MAX_JSON_CHARS = 262144
-var MAX_DEVICE_ENTRIES = 512
 var MAX_DEVICE_NAME_CHARS = 128
 var MAX_DEVICE_NAME_BYTES = 256
 
@@ -38,29 +37,17 @@ function parseFloat(json) {
   }
 }
 
-// Parse hyprctl devices JSON and return the touchpad device name.
+// Validate the one-line device name printed by omarchy-hw-touchpad.
 //
-// The list is capped and so is each name: this JSON is the one input here that
-// an attacker with a USB port has a hand in, and the name it yields is used to
-// address a device and is embedded in generated Lua. A name carrying control
-// characters is rejected outright rather than escaped -- no real device needs
-// one, and it keeps the value printable everywhere it lands.
-function parseTouchpadDevice(json) {
-  if (tooLarge(json)) return ""
-  try {
-    var obj = JSON.parse(json)
-    var mice = obj.mice || []
-    var limit = Math.min(mice.length, MAX_DEVICE_ENTRIES)
-    for (var i = 0; i < limit; i++) {
-      var raw = String(mice[i].name || "")
-      if (raw.length === 0 || raw.length > MAX_DEVICE_NAME_CHARS) continue
-      if (/[\x00-\x1f\x7f]/.test(raw)) continue
-      var name = raw.toLowerCase()
-      if (name.indexOf("touchpad") !== -1 || name.indexOf("trackpad") !== -1)
-        return raw
-    }
-  } catch (e) {}
-  return ""
+// Which device is the touchpad is Omarchy's call. Whether its name is fit to
+// use is decided here: it comes from a USB descriptor, addresses a device, and
+// is embedded in generated Lua. One that is too long or carries control
+// characters is rejected outright rather than truncated or escaped.
+function parseDeviceName(text) {
+  var name = String(text || "").replace(/^\n+|\n+$/g, "")
+  if (name.length === 0 || name.length > MAX_DEVICE_NAME_CHARS) return ""
+  if (/[\x00-\x1f\x7f]/.test(name)) return ""
+  return name
 }
 
 // Clamp scroll factor to [0.1, 2.0] and round to 1 decimal.
@@ -128,7 +115,7 @@ function parseSensitivityFile(text) {
 //
 // So the values are embedded as literals instead. The generated file opens
 // nothing, and the only outside string that reaches it -- the device name -- is
-// validated by parseTouchpadDevice and escaped by luaQuote below.
+// validated by parseDeviceName and escaped by luaQuote below.
 
 // UTF-8 encode a QML/JS (UTF-16) string to a byte array, or null if the string
 // is not well-formed. Lua strings are byte strings and Hyprland compares device
@@ -196,7 +183,7 @@ if (typeof module !== "undefined") {
   module.exports = {
     parseBool: parseBool,
     parseFloat: parseFloat,
-    parseTouchpadDevice: parseTouchpadDevice,
+    parseDeviceName: parseDeviceName,
     clampScrollFactor: clampScrollFactor,
     clampSensitivity: clampSensitivity,
     pointerSpeedLabel: pointerSpeedLabel,

@@ -272,7 +272,7 @@ shells out to already ships with Omarchy or Hyprland:
 | `timeout`, `head` | coreutils | Deadlines and output ceilings on everything the widget spawns |
 | `perl` | Already an `omarchy` package dependency | `touchpad-state`: the descriptor-anchored walk, and the no-follow, nonblocking, same-descriptor reads and writes |
 
-- Omarchy with the Quickshell bar
+- A current Omarchy (tested on 4.6.3), with the bar on any edge: top, bottom, left or right
 - Hyprland (`hyprctl` on `PATH`)
 
 The only files written outside the plugin directory are those listed under
