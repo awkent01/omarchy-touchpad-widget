@@ -163,9 +163,10 @@ Two consequences:
   `~/.local/state/omarchy/toggles/hypr/touchpad-sensitivity-value` is the only
   source of truth the slider has.
 - **The device name is data, never code.** Names come from USB descriptors.
-  They are written to a sibling `-name` file and read back by the generated
-  Lua at reload time; nothing interpolates a name into generated Lua or into a
-  QML string. The escaping and validation for the one `hyprctl eval` that does
+  They are validated, then embedded in the generated Lua only as an escaped
+  string literal, which cannot be closed early or read as code; nothing
+  interpolates a raw name into Lua, a shell word or a QML string. The escaping
+  and validation for the one `hyprctl eval` that does
   need the name live in the `touchpad-sensitivity` script, where they can be
   tested directly. Omarchy carries a migration (`1787618700.sh`) for exactly
   this class of bug, so the plugin follows the same rule.
@@ -204,12 +205,22 @@ every toggle rather than trusting its optimistic flip.
 omarchy plugin add https://github.com/awkent01/omarchy-touchpad-widget.git --enable
 ```
 
-That clones into `~/.config/omarchy/plugins/awkent01.touchpad` (the directory is
+That clones into `~/.config/omarchy/plugins/awkent01.touchpad-controls` (the directory is
 named from the manifest `id`), validates the manifest, and asks which bar
 section to place the widget in. Without `--enable`, add it later with:
 
 ```bash
-omarchy plugin enable awkent01.touchpad
+omarchy plugin enable awkent01.touchpad-controls
+```
+
+### Upgrading from `awkent01.touchpad`
+
+Before 1.2.0 this plugin's id was `awkent01.touchpad`. Remove the old one first,
+then install as above, and change the id in any keybind that calls it. Your
+settings carry over.
+
+```bash
+omarchy plugin remove awkent01.touchpad
 ```
 
 ## Uninstall
@@ -219,7 +230,7 @@ it stays disabled after the widget is gone and you will need
 `omarchy-toggle-input-device touchpad on` to get it back.
 
 ```bash
-omarchy plugin remove awkent01.touchpad
+omarchy plugin remove awkent01.touchpad-controls
 ```
 
 That removes the plugin directory but *not* the settings this widget persists.
@@ -277,7 +288,9 @@ shells out to already ships with Omarchy or Hyprland:
 
 The only files written outside the plugin directory are those listed under
 [Uninstall](#uninstall). No existing user configuration is read for writing or
-overwritten, and nothing is written except in response to a control you operate.
+overwritten. Those files are written when you operate a control, and
+`touchpad-settings.lua` is also rewritten once each time the shell starts, from
+the settings then in effect.
 
 ## Development
 
@@ -305,7 +318,7 @@ re-registers. Retry a moment later.
 Useful checks:
 
 ```bash
-omarchy-shell awkent01.touchpad open      # open the panel without clicking
+omarchy-shell awkent01.touchpad-controls open      # open the panel without clicking
 hyprctl layers | grep keyboard-panel      # confirm the panel surface exists
 grim -o eDP-1 /tmp/panel.png              # look at what actually rendered
 ```

@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "awkent01.touchpad",
+  "id": "awkent01.touchpad-controls",
   "name": "Touchpad",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "awkent01",
   "description": "Touchpad controls: toggle, scroll speed, natural scrolling, tap-to-click",
   "kinds": [
